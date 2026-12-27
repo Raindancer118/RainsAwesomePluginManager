@@ -56,12 +56,12 @@ public final class PluginRegistry {
         // once, and matched on the declared name — the name the server registered the plugin under.
         Map<Path, JarPluginMeta> onDisk = new LinkedHashMap<>();
         Map<String, Path> activeJars = new HashMap<>();
+        Map<String, Path> parkedJars = new HashMap<>();
         for (Path jar : listCandidateJars()) {
             PluginJarInspector.inspectQuietly(jar).ifPresent(meta -> {
                 onDisk.put(jar, meta);
-                if (!isParked(jar)) {
-                    activeJars.putIfAbsent(meta.name().toLowerCase(Locale.ROOT), jar);
-                }
+                (isParked(jar) ? parkedJars : activeJars)
+                        .putIfAbsent(meta.name().toLowerCase(Locale.ROOT), jar);
             });
         }
 
@@ -69,12 +69,15 @@ public final class PluginRegistry {
         for (Plugin plugin : server.getPluginManager().getPlugins()) {
             String name = plugin.getName();
             String key = name.toLowerCase(Locale.ROOT);
-            Path jar = activeJars.get(key);
+            // Parked in this session: its classes are still there, but the next start will not load it.
+            boolean parked = !activeJars.containsKey(key) && parkedJars.containsKey(key);
+            Path jar = parked ? parkedJars.get(key) : activeJars.get(key);
             byKey.put(key, new ManagedPlugin(
                     name,
                     plugin.getPluginMeta().getVersion(),
                     jar,
-                    plugin.isEnabled() ? ManagedPlugin.State.ENABLED : ManagedPlugin.State.DISABLED,
+                    plugin.isEnabled() ? ManagedPlugin.State.ENABLED
+                            : parked ? ManagedPlugin.State.PARKED : ManagedPlugin.State.DISABLED,
                     Optional.of(plugin),
                     Optional.ofNullable(jar).map(onDisk::get)));
         }

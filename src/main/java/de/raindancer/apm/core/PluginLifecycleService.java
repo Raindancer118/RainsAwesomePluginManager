@@ -84,8 +84,6 @@ public final class PluginLifecycleService {
      * attempts a hot load.
      */
     public Outcome enable(ManagedPlugin plugin) {
-        PluginManager manager = server.getPluginManager();
-
         if (plugin.state() == ManagedPlugin.State.ENABLED) {
             return Outcome.fail(plugin.name() + " is already enabled.");
         }
@@ -99,6 +97,14 @@ public final class PluginLifecycleService {
                 return Outcome.restart(plugin.name() + " will be un-parked during shutdown and "
                         + "loaded on the next start.");
             }
+            if (plugin.live().isPresent()) {
+                // Its classes are still resident, so a hot load would only collide with them.
+                Outcome again = enableLive(plugin, plugin.live().get());
+                return again.success()
+                        ? Outcome.ok(plugin.name() + " was un-parked and enabled.")
+                        : Outcome.restart(plugin.name() + " was un-parked. It cannot be started a second time "
+                                + "in this session and will load on the next server restart.");
+            }
             return hotLoad(active)
                     .map(loaded -> Outcome.ok(plugin.name() + " was un-parked and enabled."))
                     .orElseGet(() -> Outcome.restart(plugin.name()
@@ -106,18 +112,7 @@ public final class PluginLifecycleService {
         }
 
         if (plugin.live().isPresent()) {
-            Plugin live = plugin.live().get();
-            try {
-                manager.enablePlugin(live);
-            } catch (Throwable t) {
-                logger.error("Enabling {} failed", plugin.name(), t);
-                return Outcome.fail("Enabling " + plugin.name() + " failed: " + describe(t)
-                        + " " + REENABLE_HINT);
-            }
-            return live.isEnabled()
-                    ? Outcome.ok(plugin.name() + " is now enabled.")
-                    : new Outcome(false, plugin.name() + " refused to start again. " + REENABLE_HINT,
-                            true);
+            return enableLive(plugin, plugin.live().get());
         }
 
         // NOT_LOADED: the jar is there but the server never loaded it.
@@ -128,6 +123,19 @@ public final class PluginLifecycleService {
                 .map(loaded -> Outcome.ok(plugin.name() + " was loaded and enabled."))
                 .orElseGet(() -> Outcome.restart(plugin.name()
                         + " could not be loaded at runtime. Restart the server to activate it."));
+    }
+
+    private Outcome enableLive(ManagedPlugin plugin, Plugin live) {
+        try {
+            server.getPluginManager().enablePlugin(live);
+        } catch (Throwable t) {
+            logger.error("Enabling {} failed", plugin.name(), t);
+            return Outcome.fail("Enabling " + plugin.name() + " failed: " + describe(t)
+                    + " " + REENABLE_HINT);
+        }
+        return live.isEnabled()
+                ? Outcome.ok(plugin.name() + " is now enabled.")
+                : new Outcome(false, plugin.name() + " refused to start again. " + REENABLE_HINT, true);
     }
 
     /**
@@ -191,6 +199,10 @@ public final class PluginLifecycleService {
         if (plugin.name().equalsIgnoreCase("APM")) {
             return Outcome.fail("APM cannot reload itself. Use /apm reloadconfig for its settings, "
                     + "or restart the server.");
+        }
+        if (plugin.state() == ManagedPlugin.State.PARKED) {
+            return Outcome.fail(plugin.name() + " is switched off for good. Use /apm enable "
+                    + plugin.name() + " to bring it back.");
         }
         if (plugin.live().isEmpty()) {
             return Outcome.fail(plugin.name() + " is not loaded, so there is nothing to reload. "

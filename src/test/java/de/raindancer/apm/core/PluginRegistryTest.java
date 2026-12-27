@@ -40,13 +40,16 @@ class PluginRegistryTest {
                 .containsExactly(
                         org.assertj.core.groups.Tuple.tuple("loaded", ManagedPlugin.State.ENABLED),
                         org.assertj.core.groups.Tuple.tuple("Parked", ManagedPlugin.State.PARKED),
-                        org.assertj.core.groups.Tuple.tuple("Stopping", ManagedPlugin.State.DISABLED),
+                        org.assertj.core.groups.Tuple.tuple("Stopping", ManagedPlugin.State.PARKED),
                         org.assertj.core.groups.Tuple.tuple("Waiting", ManagedPlugin.State.NOT_LOADED));
 
         ManagedPlugin updated = registry.find("LOADED").orElseThrow();
         assertThat(updated.version()).as("what is running").isEqualTo("1.0");
         assertThat(updated.versionOnDisk()).as("what the next start loads").isEqualTo("2.0");
         assertThat(updated.jar()).hasFileName("some-build-7.jar");
+        assertThat(registry.find("Stopping").orElseThrow().jar())
+                .as("parked in this session, and still there to bring back or remove")
+                .hasFileName("stopping.jar" + PluginRegistry.PARKED_SUFFIX);
         assertThat(registry.names()).contains("LOADED", "waiting").doesNotContain("broken");
     }
 
