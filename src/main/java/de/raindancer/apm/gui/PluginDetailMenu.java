@@ -10,6 +10,7 @@ import de.raindancer.apm.core.InstallDatabase;
 import de.raindancer.apm.core.InstallService;
 import de.raindancer.apm.core.ManagedPlugin;
 import de.raindancer.apm.core.PluginLifecycleService;
+import de.raindancer.apm.core.UpdateService;
 import de.raindancer.apm.util.Msg;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -162,7 +163,7 @@ public final class PluginDetailMenu extends ApmMenu {
                     }
                     player.sendMessage(Msg.info("Checking for a newer build of <name>…",
                             Msg.arg("name", managed.name())));
-                    service.updateAsync(managed, result -> handleUpdate(player, result));
+                    service.updateAsync(managed, check -> handleUpdate(player, check));
                 });
 
         // Edit configuration
@@ -289,52 +290,40 @@ public final class PluginDetailMenu extends ApmMenu {
         return icon;
     }
 
-    private void handleUpdate(Player player, ApmService.PrepareResult result) {
+    private void handleUpdate(Player player, UpdateService.Check check) {
+        switch (check) {
+            case UpdateService.Check.Failed failed ->
+                    player.sendMessage(Msg.error("<detail>", Msg.arg("detail", failed.message())));
+            case UpdateService.Check.Skipped skipped ->
+                    player.sendMessage(Msg.warn("<detail>", Msg.arg("detail", skipped.reason())));
+            case UpdateService.Check.Current current ->
+                    player.sendMessage(Msg.success("<name> is already at the newest build (<version>).",
+                            Msg.arg("name", pluginName), Msg.arg("version", current.version())));
+            case UpdateService.Check.Available available ->
+                    offer(player, available.staged(), "Update " + pluginName + "?",
+                            available.change(),
+                            "The new jar is downloaded and verified.",
+                            "A restart is needed for it to take effect.");
+            case UpdateService.Check.Incompatible incompatible ->
+                    offer(player, incompatible.staged(),
+                            "The newest build is not compatible. Install anyway?",
+                            incompatible.warning(), "It may fail to load.", null);
+        }
+    }
+
+    private void offer(Player player, InstallService.StagedInstall staged, String question,
+                       String detail1, String detail2, String detail3) {
         if (!player.isOnline()) {
-            if (result instanceof ApmService.PrepareResult.Ready ready) {
-                service.discard(ready.staged());
-            } else if (result instanceof ApmService.PrepareResult.NeedsConfirmation needs) {
-                service.discard(needs.staged());
-            }
+            service.discard(staged);
             return;
         }
-        switch (result) {
-            case ApmService.PrepareResult.Failed failed ->
-                    player.sendMessage(Msg.error("<detail>", Msg.arg("detail", failed.message())));
-            case ApmService.PrepareResult.Ready ready -> {
-                Optional<ManagedPlugin> current = service.find(pluginName);
-                String currentVersion = current.map(ManagedPlugin::version).orElse(null);
-                String candidateVersion = ready.staged().meta().version();
-                if (currentVersion != null && currentVersion.equals(candidateVersion)) {
-                    service.discard(ready.staged());
-                    player.sendMessage(Msg.success("<name> is already at the newest build (<version>).",
-                            Msg.arg("name", pluginName), Msg.arg("version", currentVersion)));
-                    return;
-                }
-                menus.open(player, new ConfirmMenu(menus, this,
-                        "Update " + pluginName + "?",
-                        (currentVersion == null ? "unknown" : currentVersion) + " → "
-                                + (candidateVersion == null ? "unknown" : candidateVersion),
-                        "The new jar is downloaded and verified.",
-                        "A restart is needed for it to take effect.",
-                        confirming -> {
-                            InstallService.InstallReport report = service.commit(ready.staged());
-                            sendReport(confirming, report.success(), report.message());
-                            menus.open(confirming, this);
-                        },
-                        cancelling -> service.discard(ready.staged())));
-            }
-            case ApmService.PrepareResult.NeedsConfirmation needs ->
-                    menus.open(player, new ConfirmMenu(menus, this,
-                            "The newest build is not compatible. Install anyway?",
-                            needs.warning(), "It may fail to load.", null,
-                            confirming -> {
-                                InstallService.InstallReport report = service.commit(needs.staged());
-                                sendReport(confirming, report.success(), report.message());
-                                menus.open(confirming, this);
-                            },
-                            cancelling -> service.discard(needs.staged())));
-        }
+        menus.open(player, new ConfirmMenu(menus, this, question, detail1, detail2, detail3,
+                confirming -> {
+                    InstallService.InstallReport report = service.commit(staged);
+                    sendReport(confirming, report.success(), report.message());
+                    menus.open(confirming, this);
+                },
+                cancelling -> service.discard(staged)));
     }
 
     private void report(Player player, PluginLifecycleService.Outcome outcome) {

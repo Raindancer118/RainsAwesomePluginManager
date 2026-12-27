@@ -28,6 +28,11 @@ public final class DirectUrlSource implements PluginSource {
     }
 
     @Override
+    public String displayName() {
+        return "a direct link";
+    }
+
+    @Override
     public boolean handles(String query) {
         String lower = query.toLowerCase(Locale.ROOT);
         return lower.startsWith("http://") || lower.startsWith("https://");

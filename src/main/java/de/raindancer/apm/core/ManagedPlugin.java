@@ -47,6 +47,11 @@ public record ManagedPlugin(String name,
         }
     }
 
+    /** @return the version of the jar in the folder, which after an update is not yet the running one */
+    public String versionOnDisk() {
+        return meta.map(JarPluginMeta::version).orElse(version);
+    }
+
     /** @return whether the jar backing this plugin is on disk and known to APM */
     public boolean hasJar() {
         return jar != null;

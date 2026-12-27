@@ -1,19 +1,15 @@
 package de.raindancer.apm.source;
 
 import java.net.URI;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 
 import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
-import com.google.gson.JsonSyntaxException;
 
+import de.raindancer.apm.util.Checksum;
 import de.raindancer.apm.util.Downloader;
 import de.raindancer.apm.util.SafeFileName;
 import de.raindancer.apm.version.McVersion;
@@ -22,9 +18,9 @@ import de.raindancer.apm.version.McVersion;
  * Resolves plugins from <a href="https://modrinth.com">Modrinth</a>, which is what turns APM
  * from "download this link for me" into something that actually feels like {@code apt}.
  *
- * <p>Queries look like {@code modrinth:luckperms} or {@code modrinth:luckperms@v5.5.53-bukkit}.
- * A bare word that is not a URL is also treated as a Modrinth slug, so {@code /apm install
- * luckperms} does the obvious thing.
+ * <p>Queries look like {@code modrinth:luckperms}, {@code modrinth:luckperms@v5.5.53-bukkit} or a
+ * link to the project's page. A bare word that is not a URL is also treated as a Modrinth slug, so
+ * {@code /apm install luckperms} does the obvious thing.
  *
  * <p>Version selection asks Modrinth for builds matching the configured loader and the running
  * server version, falling back from the exact patch version to {@code major.minor} — publishers
@@ -32,15 +28,22 @@ import de.raindancer.apm.version.McVersion;
  */
 public final class ModrinthSource implements PluginSource {
 
-    private static final String API = "https://api.modrinth.com/v2";
+    private static final String NAME = "Modrinth";
     private static final String PREFIX = "modrinth:";
+    private static final String HOST = "modrinth.com";
 
     private final Downloader downloader;
     private final String loader;
+    private final String api;
 
     public ModrinthSource(Downloader downloader, String loader) {
+        this(downloader, loader, "https://api.modrinth.com/v2");
+    }
+
+    ModrinthSource(Downloader downloader, String loader, String api) {
         this.downloader = downloader;
         this.loader = loader == null || loader.isBlank() ? "paper" : loader.toLowerCase(Locale.ROOT);
+        this.api = api;
     }
 
     @Override
@@ -49,29 +52,38 @@ public final class ModrinthSource implements PluginSource {
     }
 
     @Override
+    public String displayName() {
+        return NAME;
+    }
+
+    @Override
     public boolean handles(String query) {
-        String lower = query.toLowerCase(Locale.ROOT);
-        if (lower.startsWith(PREFIX)) {
+        if (ProjectSpec.hasPrefix(query, PREFIX) || fromPage(query).isPresent()) {
             return true;
         }
         // Anything that is not a URL is treated as a slug.
-        return !lower.startsWith("http://") && !lower.startsWith("https://");
+        return !ProjectSpec.hasPrefix(query, "http://") && !ProjectSpec.hasPrefix(query, "https://");
+    }
+
+    /** Reads {@code /plugin/<slug>} and {@code /plugin/<slug>/version/<version>}. */
+    private static Optional<ProjectSpec> fromPage(String query) {
+        return ProjectSpec.pageSegments(query, HOST)
+                .filter(path -> path.length >= 2 && List.of("plugin", "mod", "project").contains(path[0]))
+                .map(path -> new ProjectSpec(path[1],
+                        path.length >= 4 && path[2].equals("version") ? path[3] : null));
     }
 
     @Override
     public ResolvedDownload resolve(String query, String serverVersion)
             throws Downloader.DownloadException {
-        String spec = stripPrefix(query);
-        String slug = spec;
-        String pinnedVersion = null;
-        int at = spec.lastIndexOf('@');
-        if (at > 0) {
-            slug = spec.substring(0, at);
-            pinnedVersion = spec.substring(at + 1);
-        }
-        validateSlug(slug);
+        Optional<ProjectSpec> page = fromPage(query);
+        ProjectSpec spec = page.isPresent()
+                ? page.get().validated(NAME)
+                : ProjectSpec.parse(ProjectSpec.hasPrefix(query, PREFIX)
+                        ? query.substring(PREFIX.length()) : query, NAME);
+        String slug = spec.slug();
 
-        JsonArray versions = fetchVersions(slug, serverVersion, pinnedVersion != null);
+        List<JsonObject> versions = fetchVersions(slug, serverVersion, spec.version() != null);
         if (versions.isEmpty()) {
             throw new Downloader.DownloadException("Modrinth has no '" + loader
                     + "' build of '" + slug + "' for Minecraft " + serverVersion
@@ -79,71 +91,57 @@ public final class ModrinthSource implements PluginSource {
                     + "jar URL with /apm install <url> if you know what you are doing.");
         }
 
-        JsonObject version = pinnedVersion == null
+        JsonObject version = spec.version() == null
                 ? newest(versions)
-                : pinned(versions, pinnedVersion, slug);
+                : pinned(versions, spec.version(), slug);
 
         JsonObject file = primaryFile(version, slug);
-        String rawUrl = string(file, "url");
+        String rawUrl = Json.string(file, "url");
         if (rawUrl == null) {
             throw new Downloader.DownloadException(
                     "Modrinth returned a version of '" + slug + "' without a download URL.");
         }
 
-        URI uri = downloader.validate(rawUrl);
-        String fileName = SafeFileName.fromName(string(file, "filename"), slug);
-        Optional<String> sha512 = Optional.ofNullable(file.getAsJsonObject("hashes"))
-                .map(hashes -> string(hashes, "sha512"));
-
         return new ResolvedDownload(
-                uri,
-                fileName,
-                sha512,
+                downloader.validate(rawUrl),
+                SafeFileName.fromName(Json.string(file, "filename"), slug),
+                Optional.ofNullable(Json.string(Json.child(file, "hashes"), "sha512"))
+                        .map(hex -> new Checksum(Checksum.Algorithm.SHA512, hex)),
                 id(),
-                Optional.ofNullable(string(version, "project_id")),
-                Optional.ofNullable(string(version, "id")),
-                Optional.ofNullable(string(version, "version_number")),
-                stringList(version.getAsJsonArray("game_versions")));
+                Optional.ofNullable(Json.string(version, "project_id")),
+                Optional.ofNullable(Json.string(version, "id")),
+                Optional.ofNullable(Json.string(version, "version_number")),
+                Json.strings(version, "game_versions"));
     }
 
     @Override
     public List<SearchResult> search(String query, String serverVersion)
             throws Downloader.DownloadException {
         String facets = "[[\"project_type:plugin\"],[\"categories:" + loader + "\"]]";
-        String url = API + "/search?limit=10&index=relevance"
-                + "&query=" + encode(query)
-                + "&facets=" + encode(facets);
+        String url = api + "/search?limit=10&index=relevance"
+                + "&query=" + Json.queryEncode(query)
+                + "&facets=" + Json.queryEncode(facets);
 
-        JsonObject root = parseObject(downloader.getString(URI.create(url)), "search results");
-        JsonArray hits = root.getAsJsonArray("hits");
-        if (hits == null) {
-            return List.of();
-        }
-
-        List<SearchResult> results = new ArrayList<>(hits.size());
-        for (JsonElement element : hits) {
-            if (!(element instanceof JsonObject hit)) {
-                continue;
-            }
-            String slug = string(hit, "slug");
-            if (slug == null) {
-                continue;
-            }
-            results.add(new SearchResult(
-                    slug,
-                    Optional.ofNullable(string(hit, "title")).orElse(slug),
-                    Optional.ofNullable(string(hit, "description")).orElse(""),
-                    hit.has("downloads") && hit.get("downloads").isJsonPrimitive()
-                            ? hit.get("downloads").getAsLong() : -1L));
-        }
-        return results;
+        JsonObject root = Json.object(downloader.getString(URI.create(url)), NAME, "search results");
+        return Json.objects(root, "hits").stream()
+                .filter(hit -> Json.string(hit, "slug") != null)
+                .map(hit -> {
+                    String slug = Json.string(hit, "slug");
+                    String title = Json.string(hit, "title");
+                    String description = Json.string(hit, "description");
+                    return new SearchResult(id(), slug,
+                            title == null ? slug : title,
+                            description == null ? "" : description,
+                            Json.number(hit, "downloads", -1L));
+                })
+                .toList();
     }
 
     /**
      * Asks Modrinth for versions, narrowing by game version unless the caller pinned an explicit
      * version (in which case the pin wins over compatibility filtering).
      */
-    private JsonArray fetchVersions(String slug, String serverVersion, boolean pinned)
+    private List<JsonObject> fetchVersions(String slug, String serverVersion, boolean pinned)
             throws Downloader.DownloadException {
         List<String> gameVersionCandidates = new ArrayList<>();
         if (pinned) {
@@ -159,117 +157,55 @@ public final class ModrinthSource implements PluginSource {
         }
 
         for (String gameVersion : gameVersionCandidates) {
-            StringBuilder url = new StringBuilder(API + "/project/" + encode(slug) + "/version");
-            url.append("?loaders=").append(encode("[\"" + loader + "\"]"));
+            StringBuilder url = new StringBuilder(api + "/project/" + Json.pathEncode(slug) + "/version");
+            url.append("?loaders=").append(Json.queryEncode("[\"" + loader + "\"]"));
             if (gameVersion != null) {
-                url.append("&game_versions=").append(encode("[\"" + gameVersion + "\"]"));
+                url.append("&game_versions=").append(Json.queryEncode("[\"" + gameVersion + "\"]"));
             }
-            JsonArray versions = parseArray(downloader.getString(URI.create(url.toString())),
-                    "version list for " + slug);
+            List<JsonObject> versions;
+            try {
+                JsonArray answer = Json.array(downloader.getString(URI.create(url.toString())), NAME,
+                        "version list for " + slug);
+                versions = Json.objects(answer);
+            } catch (Downloader.NotFoundException e) {
+                throw new Downloader.DownloadException("Modrinth has no project '" + slug
+                        + "'. /apm search " + slug + " also looks on Hangar.", e);
+            }
             if (!versions.isEmpty()) {
                 return versions;
             }
         }
-        return new JsonArray();
+        return List.of();
     }
 
     /** Modrinth returns versions newest first, but prefer a stable release over a beta/alpha. */
-    private static JsonObject newest(JsonArray versions) {
-        for (JsonElement element : versions) {
-            if (element instanceof JsonObject version
-                    && "release".equals(string(version, "version_type"))) {
-                return version;
-            }
-        }
-        return versions.get(0).getAsJsonObject();
+    private static JsonObject newest(List<JsonObject> versions) {
+        return versions.stream()
+                .filter(version -> "release".equals(Json.string(version, "version_type")))
+                .findFirst()
+                .orElse(versions.getFirst());
     }
 
-    private static JsonObject pinned(JsonArray versions, String wanted, String slug)
+    private static JsonObject pinned(List<JsonObject> versions, String wanted, String slug)
             throws Downloader.DownloadException {
-        for (JsonElement element : versions) {
-            if (!(element instanceof JsonObject version)) {
-                continue;
-            }
-            if (wanted.equalsIgnoreCase(string(version, "version_number"))
-                    || wanted.equalsIgnoreCase(string(version, "id"))) {
-                return version;
-            }
-        }
-        throw new Downloader.DownloadException("'" + slug + "' has no version '" + wanted + "'.");
+        return versions.stream()
+                .filter(version -> wanted.equalsIgnoreCase(Json.string(version, "version_number"))
+                        || wanted.equalsIgnoreCase(Json.string(version, "id")))
+                .findFirst()
+                .orElseThrow(() -> new Downloader.DownloadException(
+                        "'" + slug + "' has no version '" + wanted + "'."));
     }
 
     private static JsonObject primaryFile(JsonObject version, String slug)
             throws Downloader.DownloadException {
-        JsonArray files = version.getAsJsonArray("files");
-        if (files == null || files.isEmpty()) {
+        List<JsonObject> files = Json.objects(version, "files");
+        if (files.isEmpty()) {
             throw new Downloader.DownloadException(
                     "Modrinth returned a version of '" + slug + "' with no files attached.");
         }
-        for (JsonElement element : files) {
-            if (element instanceof JsonObject file
-                    && file.has("primary") && file.get("primary").getAsBoolean()) {
-                return file;
-            }
-        }
-        return files.get(0).getAsJsonObject();
-    }
-
-    private static void validateSlug(String slug) throws Downloader.DownloadException {
-        if (slug.isBlank() || !slug.matches("[A-Za-z0-9!@$()`.+,\"\\-']{1,64}")) {
-            throw new Downloader.DownloadException(
-                    "'" + slug + "' is not a valid Modrinth project slug or id.");
-        }
-    }
-
-    private static String stripPrefix(String query) {
-        return query.toLowerCase(Locale.ROOT).startsWith(PREFIX)
-                ? query.substring(PREFIX.length()).trim()
-                : query.trim();
-    }
-
-    private static JsonObject parseObject(String json, String what) throws Downloader.DownloadException {
-        try {
-            JsonElement parsed = JsonParser.parseString(json);
-            if (!parsed.isJsonObject()) {
-                throw new Downloader.DownloadException("Modrinth returned unexpected " + what + ".");
-            }
-            return parsed.getAsJsonObject();
-        } catch (JsonSyntaxException e) {
-            throw new Downloader.DownloadException("Modrinth returned malformed " + what + ".", e);
-        }
-    }
-
-    private static JsonArray parseArray(String json, String what) throws Downloader.DownloadException {
-        try {
-            JsonElement parsed = JsonParser.parseString(json);
-            if (!parsed.isJsonArray()) {
-                throw new Downloader.DownloadException("Modrinth returned unexpected " + what + ".");
-            }
-            return parsed.getAsJsonArray();
-        } catch (JsonSyntaxException e) {
-            throw new Downloader.DownloadException("Modrinth returned malformed " + what + ".", e);
-        }
-    }
-
-    private static String string(JsonObject object, String key) {
-        JsonElement element = object.get(key);
-        return element == null || element.isJsonNull() ? null : element.getAsString();
-    }
-
-    private static List<String> stringList(JsonArray array) {
-        if (array == null) {
-            return List.of();
-        }
-        List<String> values = new ArrayList<>(array.size());
-        for (JsonElement element : array) {
-            if (element != null && element.isJsonPrimitive()) {
-                values.add(element.getAsString());
-            }
-        }
-        return values;
-    }
-
-    private static String encode(String value) {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+        return files.stream()
+                .filter(file -> "true".equals(Json.string(file, "primary")))
+                .findFirst()
+                .orElse(files.getFirst());
     }
 }

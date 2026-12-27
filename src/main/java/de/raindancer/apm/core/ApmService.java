@@ -6,9 +6,8 @@ import java.util.Optional;
 import java.util.function.Consumer;
 
 import de.raindancer.apm.ApmPlugin;
-import de.raindancer.apm.source.DirectUrlSource;
-import de.raindancer.apm.source.ModrinthSource;
-import de.raindancer.apm.source.PluginSource;
+import de.raindancer.apm.source.CatalogueSearch;
+import de.raindancer.apm.source.Sources;
 import de.raindancer.apm.util.Downloader;
 import de.raindancer.apm.version.CompatibilityCheck;
 
@@ -50,6 +49,7 @@ public final class ApmService {
     private final RestartService restarts;
     private final ConfigEditService configs;
     private final RestartScriptService restartScripts;
+    private final UpdateService updates;
 
     public ApmService(ApmPlugin plugin,
                       PluginRegistry registry,
@@ -69,6 +69,9 @@ public final class ApmService {
         this.restarts = restarts;
         this.configs = configs;
         this.restartScripts = restartScripts;
+        this.updates = new UpdateService(installs, database, registry::snapshot, plugin::config,
+                this::sources, plugin::serverVersion, plugin::runAsync, plugin::runOnMain,
+                plugin.getSLF4JLogger());
     }
 
     /** Tells whether a restart would really restart, and can write a script so that it does. */
@@ -146,16 +149,13 @@ public final class ApmService {
      */
     public void prepareAsync(String query, Consumer<PrepareResult> callback) {
         ApmConfig config = plugin.config();
-        Downloader downloader = new Downloader(config, plugin.userAgent());
-        List<PluginSource> sources = List.of(
-                new DirectUrlSource(downloader),
-                new ModrinthSource(downloader, config.modrinthLoaderFilter()));
+        Sources sources = sources(config);
 
         plugin.runAsync(() -> {
             PrepareResult result;
             try {
                 InstallService.StagedInstall staged =
-                        installs.prepare(sources, query, serverVersion(), downloader);
+                        installs.prepare(sources, query, serverVersion());
                 if (staged.compatibility().isCompatible() || config.allowIncompatible()) {
                     result = new PrepareResult.Ready(staged);
                 } else {
@@ -181,56 +181,42 @@ public final class ApmService {
 
     /** Discards a staged install the user declined. Main thread; the delete is trivial. */
     public void discard(InstallService.StagedInstall staged) {
-        try {
-            java.nio.file.Files.deleteIfExists(staged.cachedJar());
-        } catch (java.io.IOException e) {
-            plugin.getSLF4JLogger().warn("Could not delete the discarded download {}: {}",
-                    staged.cachedJar(), e.getMessage());
-        }
+        installs.discard(staged);
+    }
+
+    /** Looks for a newer build of a tracked plugin. The caller commits or discards what comes back. */
+    public void updateAsync(ManagedPlugin managed, Consumer<UpdateService.Check> callback) {
+        updates.checkAsync(managed, callback);
     }
 
     /**
-     * Re-runs the original install query for a tracked plugin.
+     * Updates every tracked plugin and reports once at the end, on the main thread.
      *
-     * @param callback receives the result on the main thread
+     * @return {@code false} when such a run is already going on
      */
-    public void updateAsync(ManagedPlugin managed, Consumer<PrepareResult> callback) {
-        Optional<InstallDatabase.Record> record = database.get(managed.name());
-        if (record.isEmpty()) {
-            callback.accept(new PrepareResult.Failed(managed.name()
-                    + " was not installed through APM, so APM does not know where to update it from. "
-                    + "Install it once with /apm install <url-or-slug> to start tracking it."));
-            return;
-        }
-        prepareAsync(record.get().query(), callback);
+    public boolean updateAllAsync(Consumer<UpdateReport> callback) {
+        return updates.updateAllAsync(callback);
+    }
+
+    private Sources sources(ApmConfig config) {
+        return Sources.of(config, plugin.userAgent());
     }
 
     // --- search ----------------------------------------------------------------------------
 
-    /**
-     * Searches the plugin catalogue. Delivers results on the main thread.
-     *
-     * @param callback receives the hits, or an empty list plus a non-null error message
-     */
-    public void searchAsync(String query, java.util.function.BiConsumer<List<PluginSource.SearchResult>, String> callback) {
-        ApmConfig config = plugin.config();
-        Downloader downloader = new Downloader(config, plugin.userAgent());
-        ModrinthSource modrinth = new ModrinthSource(downloader, config.modrinthLoaderFilter());
-
+    /** Searches every catalogue. Delivers the result on the main thread. */
+    public void searchAsync(String query, Consumer<CatalogueSearch.Result> callback) {
+        Sources sources = sources(plugin.config());
         plugin.runAsync(() -> {
-            List<PluginSource.SearchResult> hits = List.of();
-            String error = null;
+            CatalogueSearch.Result result;
             try {
-                hits = modrinth.search(query, serverVersion());
-            } catch (Downloader.DownloadException e) {
-                error = e.getMessage();
+                result = CatalogueSearch.search(sources.catalogues(), query, serverVersion());
             } catch (RuntimeException e) {
                 plugin.getSLF4JLogger().error("Search for '{}' failed", query, e);
-                error = "Unexpected failure: " + e;
+                result = new CatalogueSearch.Result(List.of(), List.of("Unexpected failure: " + e));
             }
-            List<PluginSource.SearchResult> delivered = hits;
-            String deliveredError = error;
-            plugin.runOnMain(() -> callback.accept(delivered, deliveredError));
+            CatalogueSearch.Result delivered = result;
+            plugin.runOnMain(() -> callback.accept(delivered));
         });
     }
 

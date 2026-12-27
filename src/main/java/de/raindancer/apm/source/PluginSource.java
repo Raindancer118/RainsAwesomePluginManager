@@ -14,6 +14,9 @@ public interface PluginSource {
     /** Short identifier used in messages and in APM's install database. */
     String id();
 
+    /** Name shown to people, e.g. {@code Modrinth}. */
+    String displayName();
+
     /** @return {@code true} if this source claims responsibility for the given query */
     boolean handles(String query);
 
@@ -39,11 +42,17 @@ public interface PluginSource {
     /**
      * A catalogue entry.
      *
+     * @param sourceId    id of the source it was found on
      * @param slug        stable identifier usable with {@link #resolve}
      * @param title       display name
      * @param description short description
      * @param downloads   download count, or -1 when unknown
      */
-    record SearchResult(String slug, String title, String description, long downloads) {
+    record SearchResult(String sourceId, String slug, String title, String description, long downloads) {
+
+        /** @return what to pass to {@code /apm install} */
+        public String query() {
+            return sourceId + ":" + slug;
+        }
     }
 }

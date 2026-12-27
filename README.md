@@ -15,9 +15,12 @@ from inside the game — by command or through a full inventory GUI.
   the plugin descriptor *without loading a single class from it*, checks the declared
   `api-version` against your server, and only then puts it in place.
 - **Install from a catalogue.** `/apm install luckperms` resolves against Modrinth and picks the
-  newest stable build that matches your Minecraft version and loader.
-- **Search in-game.** `/apm search <term>` shows catalogue hits as a clickable list; one click
-  installs.
+  newest stable build that matches your Minecraft version and loader. `hangar:Chunky` does the same
+  on Hangar, `@1.5.123` pins a version, and links to a project page on either site work too.
+- **Update everything at once.** `/apm update --all` checks every plugin APM installed and ends in one
+  report: what changed from which version to which, what was not compatible, what failed and why.
+- **Search in-game.** `/apm search <term>` asks Modrinth and Hangar and shows the hits as a
+  clickable list; one click installs.
 - **Edit other plugins' configs in a GUI.** Browse any plugin's `config.yml`, toggle booleans by
   clicking, type new numbers and strings, add/remove/reorder list entries. Comments in the file are
   preserved, value types are kept, and a timestamped backup is written before every change.
@@ -47,8 +50,8 @@ configure before it is safe.
 | `/apm gui` | open the graphical interface |
 | `/apm list` | every plugin and its state |
 | `/apm info <plugin>` | details, dependencies, compatibility |
-| `/apm search <term>` | search the Modrinth catalogue |
-| `/apm install <url\|slug>` | download, verify and install |
+| `/apm search <term>` | search Modrinth and Hangar |
+| `/apm install <url\|slug>` | download, verify and install; `modrinth:` or `hangar:` picks the catalogue |
 | `/apm update <plugin\|--all>` | fetch a newer build of a tracked plugin |
 | `/apm enable <plugin>` | switch a plugin on |
 | `/apm disable <plugin> [--permanent]` | switch it off, optionally across restarts |
@@ -93,7 +96,9 @@ Installing a plugin means executing arbitrary code with full server privileges, 
 
 - HTTPS is enforced by default; an optional host allow list narrows it further.
 - The size cap is enforced *while streaming*, not from the `Content-Length` a remote server claims.
-- SHA-512 is verified against the publisher's hash whenever the source provides one.
+- The publisher's hash (SHA-512 on Modrinth, SHA-256 on Hangar) is verified whenever there is one.
+- A bare name only ever means Modrinth. The same name can belong to somebody else on Hangar, so APM
+  never falls back from one catalogue to the other on its own.
 - Descriptors are parsed with SnakeYAML's `SafeConstructor` — no arbitrary object instantiation —
   behind a size cap and a zip-bomb guard.
 - Every file name derived from remote input is sanitised; path traversal is impossible.

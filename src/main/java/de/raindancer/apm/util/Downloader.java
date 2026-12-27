@@ -12,9 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
-import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -37,6 +35,13 @@ public final class Downloader {
 
         public DownloadException(String message, Throwable cause) {
             super(message, cause);
+        }
+    }
+
+    /** The server answered, but there is nothing at that address. */
+    public static class NotFoundException extends DownloadException {
+        public NotFoundException(String message) {
+            super(message);
         }
     }
 
@@ -94,7 +99,7 @@ public final class Downloader {
     }
 
     /**
-     * Fetches a text body, used for the Modrinth JSON API.
+     * Fetches a text body, used for the catalogues' JSON APIs.
      *
      * @throws DownloadException on any non-2xx response or transport failure
      */
@@ -108,7 +113,7 @@ public final class Downloader {
         try {
             HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 404) {
-                throw new DownloadException("Not found (HTTP 404): " + uri);
+                throw new NotFoundException("Not found (HTTP 404): " + uri);
             }
             if (response.statusCode() / 100 != 2) {
                 throw new DownloadException("Request failed with HTTP " + response.statusCode() + ": " + uri);
@@ -125,9 +130,9 @@ public final class Downloader {
     /**
      * Streams a URI to {@code target}, enforcing the configured size cap while reading.
      *
-     * @param expectedSha512 optional lowercase hex digest the payload must match
+     * @param expected optional hash the payload must match
      */
-    public Result download(URI uri, Path target, Optional<String> expectedSha512)
+    public Result download(URI uri, Path target, Optional<Checksum> expected)
             throws DownloadException {
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .header("User-Agent", userAgent)
@@ -154,7 +159,10 @@ public final class Downloader {
                         + megabytes(config.maxDownloadBytes()) + " MB limit from config.yml.");
             }
 
-            MessageDigest digest = MessageDigest.getInstance("SHA-512");
+            MessageDigest digest = Checksum.Algorithm.SHA512.digest();
+            MessageDigest published = expected.isPresent()
+                    && expected.get().algorithm() != Checksum.Algorithm.SHA512
+                    ? expected.get().algorithm().digest() : null;
             long total = 0;
             byte[] buffer = new byte[64 * 1024];
             try (InputStream in = response.body();
@@ -167,6 +175,9 @@ public final class Downloader {
                                 + megabytes(config.maxDownloadBytes()) + " MB limit from config.yml.");
                     }
                     digest.update(buffer, 0, read);
+                    if (published != null) {
+                        published.update(buffer, 0, read);
+                    }
                     out.write(buffer, 0, read);
                 }
             }
@@ -175,20 +186,19 @@ public final class Downloader {
                 throw new DownloadException("The server returned an empty file.");
             }
 
-            String actual = HexFormat.of().formatHex(digest.digest());
-            if (expectedSha512.isPresent() && !expectedSha512.get().equalsIgnoreCase(actual)) {
+            Checksum sha512 = Checksum.of(Checksum.Algorithm.SHA512, digest);
+            Checksum actual = published == null
+                    ? sha512 : Checksum.of(expected.get().algorithm(), published);
+            if (expected.isPresent() && !expected.get().equals(actual)) {
                 throw new DownloadException("Checksum mismatch — the downloaded file does not match "
                         + "the hash published by the source. Aborting for safety.");
             }
 
             Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING);
-            return new Result(target, actual, total, response.uri());
+            return new Result(target, sha512.hex(), total, response.uri());
         } catch (DownloadException e) {
             deleteQuietly(partial);
             throw e;
-        } catch (NoSuchAlgorithmException e) {
-            deleteQuietly(partial);
-            throw new DownloadException("This JVM has no SHA-512 implementation.", e);
         } catch (IOException e) {
             deleteQuietly(partial);
             throw new DownloadException("Download failed: " + e.getMessage(), e);

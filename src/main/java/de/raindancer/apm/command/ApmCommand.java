@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 import de.raindancer.apm.ApmPlugin;
 import de.raindancer.apm.core.ApmService;
@@ -12,8 +13,12 @@ import de.raindancer.apm.core.InstallService;
 import de.raindancer.apm.core.ManagedPlugin;
 import de.raindancer.apm.core.PendingActions;
 import de.raindancer.apm.core.PluginLifecycleService;
+import de.raindancer.apm.core.UpdateReport;
+import de.raindancer.apm.core.UpdateService;
 import de.raindancer.apm.gui.MainMenu;
 import de.raindancer.apm.gui.MenuManager;
+import de.raindancer.apm.gui.SearchResultsMenu;
+import de.raindancer.apm.gui.UpdateReportMenu;
 import de.raindancer.apm.util.Msg;
 import io.papermc.paper.command.brigadier.BasicCommand;
 import io.papermc.paper.command.brigadier.CommandSourceStack;
@@ -121,7 +126,14 @@ public final class ApmCommand implements BasicCommand {
         String partial = args[args.length - 1].toLowerCase(Locale.ROOT);
 
         return switch (sub) {
-            case "info", "enable", "disable", "reload", "config", "remove", "purge", "update" -> args.length == 2
+            case "update" -> args.length == 2
+                    ? Stream.concat(Stream.of("--all"),
+                                    service.database().all().values().stream()
+                                            .map(InstallDatabase.Record::pluginName).sorted())
+                            .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(partial))
+                            .toList()
+                    : List.of();
+            case "info", "enable", "disable", "reload", "config", "remove", "purge" -> args.length == 2
                     ? service.list().stream()
                             .map(ManagedPlugin::name)
                             .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(partial))
@@ -131,7 +143,7 @@ public final class ApmCommand implements BasicCommand {
                     ? List.of("list", "apply").stream().filter(o -> o.startsWith(partial)).toList()
                     : List.of();
             case "install" -> args.length == 2
-                    ? List.of("https://", "modrinth:")
+                    ? Stream.of("https://", "modrinth:", "hangar:").filter(o -> o.startsWith(partial)).toList()
                     : List.of();
             case "restart" -> args.length == 2 ? List.of("--yes", "cancel", "0", "10", "30") : List.of();
             case "restartscript" -> args.length == 2
@@ -245,30 +257,27 @@ public final class ApmCommand implements BasicCommand {
             return;
         }
         String term = String.join(" ", args);
+        if (sender instanceof Player player) {
+            SearchResultsMenu.search(service, menus, new MainMenu(service, menus), player, term);
+            return;
+        }
         sender.sendMessage(Msg.info("Searching for <term>…", Msg.arg("term", term)));
 
-        service.searchAsync(term, (hits, error) -> {
-            if (error != null) {
-                sender.sendMessage(Msg.error("Search failed: <detail>", Msg.arg("detail", error)));
-                return;
-            }
-            if (hits.isEmpty()) {
+        service.searchAsync(term, result -> {
+            result.problems().forEach(problem -> sender.sendMessage(Msg.error("<detail>",
+                    Msg.arg("detail", problem))));
+            if (result.hits().isEmpty()) {
                 sender.sendMessage(Msg.warn("Nothing found for <term>.", Msg.arg("term", term)));
                 return;
             }
-            if (sender instanceof Player player) {
-                menus.open(player, new de.raindancer.apm.gui.SearchResultsMenu(
-                        service, menus, new MainMenu(service, menus), term, hits));
-                return;
-            }
             sender.sendMessage(Msg.info("<count> result<s>:",
-                    Msg.arg("count", String.valueOf(hits.size())),
-                    Msg.arg("s", hits.size() == 1 ? "" : "s")));
-            hits.forEach(hit -> sender.sendMessage(Msg.raw(
+                    Msg.arg("count", String.valueOf(result.hits().size())),
+                    Msg.arg("s", result.hits().size() == 1 ? "" : "s")));
+            result.hits().forEach(hit -> sender.sendMessage(Msg.raw(
                     "  <" + Msg.ACCENT + "><title></" + Msg.ACCENT + "> <" + Msg.MUTED
-                            + ">(modrinth:<slug>) — <description>",
+                            + ">(<query>) — <description>",
                     Msg.arg("title", hit.title()),
-                    Msg.arg("slug", hit.slug()),
+                    Msg.arg("query", hit.query()),
                     Msg.arg("description", hit.description()))));
         });
     }
@@ -276,7 +285,7 @@ public final class ApmCommand implements BasicCommand {
     private void install(CommandSender sender, String[] args) {
         if (args.length == 0) {
             sender.sendMessage(Msg.error("Usage: /apm install <url|slug> — e.g. "
-                    + "/apm install modrinth:luckperms"));
+                    + "/apm install modrinth:luckperms or /apm install hangar:Chunky"));
             return;
         }
         String query = args[0];
@@ -333,44 +342,55 @@ public final class ApmCommand implements BasicCommand {
         sender.sendMessage(Msg.info("Checking for a newer build of <name>…",
                 Msg.arg("name", managed.name())));
 
-        service.updateAsync(managed, result -> {
-            switch (result) {
-                case ApmService.PrepareResult.Failed failed ->
+        service.updateAsync(managed, check -> {
+            switch (check) {
+                case UpdateService.Check.Failed failed ->
                         sender.sendMessage(Msg.error("<detail>", Msg.arg("detail", failed.message())));
-                case ApmService.PrepareResult.Ready ready -> {
-                    String candidate = ready.staged().meta().version();
-                    if (managed.version() != null && managed.version().equals(candidate)) {
-                        service.discard(ready.staged());
-                        sender.sendMessage(Msg.success("<name> is already at <version>.",
+                case UpdateService.Check.Skipped skipped ->
+                        sender.sendMessage(Msg.warn("<detail>", Msg.arg("detail", skipped.reason())));
+                case UpdateService.Check.Current current ->
+                        sender.sendMessage(Msg.success("<name> is already at the newest build (<version>).",
                                 Msg.arg("name", managed.name()),
-                                Msg.arg("version", managed.version())));
-                        return;
-                    }
-                    commit(sender, ready.staged());
-                }
-                case ApmService.PrepareResult.NeedsConfirmation needs -> {
-                    service.discard(needs.staged());
+                                Msg.arg("version", current.version())));
+                case UpdateService.Check.Available available -> commit(sender, available.staged());
+                case UpdateService.Check.Incompatible incompatible -> {
+                    service.discard(incompatible.staged());
                     sender.sendMessage(Msg.warn("The newest build of <name> is not compatible: "
                             + "<detail> Nothing was changed.",
-                            Msg.arg("name", managed.name()), Msg.arg("detail", needs.warning())));
+                            Msg.arg("name", managed.name()), Msg.arg("detail", incompatible.warning())));
                 }
             }
         });
     }
 
     private void updateAll(CommandSender sender) {
-        var tracked = service.database().all();
-        if (tracked.isEmpty()) {
+        int tracked = service.database().all().size();
+        if (tracked == 0) {
             sender.sendMessage(Msg.warn("APM is not tracking any plugin yet, so there is nothing "
                     + "to update. Install something with /apm install first."));
             return;
         }
+        if (!service.updateAllAsync(report -> report(sender, report))) {
+            sender.sendMessage(Msg.warn("An update of all plugins is already running."));
+            return;
+        }
         sender.sendMessage(Msg.info("Checking <count> tracked plugin<s>…",
-                Msg.arg("count", String.valueOf(tracked.size())),
-                Msg.arg("s", tracked.size() == 1 ? "" : "s")));
-        for (InstallDatabase.Record record : tracked.values()) {
-            service.find(record.pluginName()).ifPresent(managed ->
-                    update(sender, new String[]{managed.name()}));
+                Msg.arg("count", String.valueOf(tracked)),
+                Msg.arg("s", tracked == 1 ? "" : "s")));
+    }
+
+    private void report(CommandSender sender, UpdateReport report) {
+        sender.sendMessage(Msg.info("Update finished: <headline>.",
+                Msg.arg("headline", report.headline())));
+        report.notable().forEach(entry -> {
+            String colour = UpdateReportMenu.colour(entry.status());
+            sender.sendMessage(Msg.raw("  <" + colour + ">● </" + colour + "><" + Msg.TEXT + "><name></"
+                            + Msg.TEXT + "> <" + Msg.MUTED + "><detail>",
+                    Msg.arg("name", entry.plugin()), Msg.arg("detail", entry.detail())));
+        });
+        if (report.needsRestart()) {
+            sender.sendMessage(Msg.warn("The updated plugins are stopped until the server restarts."));
+            sender.sendMessage(clickable("Restart the server now", "/apm restart --yes"));
         }
     }
 
@@ -576,7 +596,7 @@ public final class ApmCommand implements BasicCommand {
         helpLine(sender, "/apm gui", "open the graphical interface");
         helpLine(sender, "/apm list", "every plugin and its state");
         helpLine(sender, "/apm info <plugin>", "details, dependencies, compatibility");
-        helpLine(sender, "/apm search <term>", "search the Modrinth catalogue");
+        helpLine(sender, "/apm search <term>", "search Modrinth and Hangar");
         helpLine(sender, "/apm install <url|slug>", "download, verify and install");
         helpLine(sender, "/apm update <plugin|--all>", "fetch a newer build of a tracked plugin");
         helpLine(sender, "/apm enable <plugin>", "switch a plugin on");

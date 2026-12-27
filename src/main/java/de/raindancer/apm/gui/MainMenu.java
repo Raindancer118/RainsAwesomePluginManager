@@ -4,6 +4,7 @@ import de.raindancer.apm.core.ApmService;
 import de.raindancer.apm.core.ManagedPlugin;
 import de.raindancer.apm.util.Msg;
 import org.bukkit.Material;
+import org.bukkit.entity.Player;
 
 /**
  * APM's root screen: one entry point per feature area.
@@ -42,27 +43,13 @@ public final class MainMenu extends ApmMenu {
 
         set(13, Icon.of(Material.SPYGLASS)
                 .title("<" + Msg.ACCENT + "><bold>Search for plugins</bold>")
-                .lore("Search the Modrinth catalogue for")
+                .lore("Search Modrinth and Hangar for")
                 .lore("plugins that fit Minecraft <version>",
                         Msg.arg("version", service.serverVersion()))
                 .blank()
                 .action("Type a search term and install from the results")
                 .build(), (player, click) -> menus.promptForText(player, "a search term",
-                        term -> service.searchAsync(term, (hits, error) -> {
-                            if (error != null) {
-                                player.sendMessage(Msg.error("Search failed: <detail>",
-                                        Msg.arg("detail", error)));
-                                menus.open(player, this);
-                                return;
-                            }
-                            if (hits.isEmpty()) {
-                                player.sendMessage(Msg.warn("Nothing found for <term>.",
-                                        Msg.arg("term", term)));
-                                menus.open(player, this);
-                                return;
-                            }
-                            menus.open(player, new SearchResultsMenu(service, menus, this, term, hits));
-                        }),
+                        term -> SearchResultsMenu.search(service, menus, this, player, term),
                         () -> menus.open(player, this)));
 
         set(15, Icon.of(Material.HOPPER)
@@ -76,6 +63,25 @@ public final class MainMenu extends ApmMenu {
                 .build(), (player, click) -> menus.promptForText(player, "an https:// link to a .jar",
                         url -> InstallFlow.start(service, menus, this, player, url),
                         () -> menus.open(player, this)));
+
+        int tracked = service.database().all().size();
+        set(28, Icon.of(tracked > 0 ? Material.ENDER_EYE : Material.GRAY_DYE)
+                .title((tracked > 0 ? "<" + Msg.ACCENT + ">" : "<" + Msg.MUTED + ">")
+                        + "<bold>Update everything</bold>")
+                .lore("<count> plugin<s> installed through APM", Msg.arg("count", String.valueOf(tracked)),
+                        Msg.arg("s", tracked == 1 ? "" : "s"))
+                .blank()
+                .action(tracked > 0 ? "Fetch newer builds" : "Nothing to update yet")
+                .build(), (player, click) -> {
+                    if (tracked > 0) {
+                        menus.open(player, new ConfirmMenu(menus, this,
+                                "Update all " + tracked + " plugins APM installed?",
+                                "Each one with a newer build is replaced right away.",
+                                "Replaced plugins are stopped until the next restart.",
+                                null,
+                                confirming -> updateAll(confirming)));
+                    }
+                });
 
         set(29, Icon.of(Material.CLOCK)
                 .title((pendingCount > 0 ? "<" + Msg.WARN + ">" : "<" + Msg.TEXT + ">")
@@ -142,5 +148,19 @@ public final class MainMenu extends ApmMenu {
                 .build());
 
         drawBackOrClose(menus, size() - 1);
+    }
+
+    private void updateAll(Player player) {
+        player.closeInventory();
+        boolean started = service.updateAllAsync(report -> {
+            if (player.isOnline()) {
+                player.sendMessage(Msg.info("Update finished: <headline>.",
+                        Msg.arg("headline", report.headline())));
+                menus.open(player, new UpdateReportMenu(service, menus, this, report));
+            }
+        });
+        player.sendMessage(started
+                ? Msg.info("Looking for newer builds. The report opens when it is done.")
+                : Msg.warn("An update of all plugins is already running."));
     }
 }

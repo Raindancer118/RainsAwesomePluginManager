@@ -5,11 +5,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
 
 import de.raindancer.apm.source.PluginSource;
 import de.raindancer.apm.source.ResolvedDownload;
+import de.raindancer.apm.source.Sources;
+import de.raindancer.apm.util.Checksum;
 import de.raindancer.apm.util.Downloader;
 import de.raindancer.apm.version.CompatibilityCheck;
 import de.raindancer.apm.version.McVersion;
@@ -31,6 +32,7 @@ public final class InstallService {
      * A validated jar in APM's cache, ready to be moved into place.
      *
      * @param cachedJar     the verified download
+     * @param sha512        its hash
      * @param meta          descriptor read from that jar
      * @param compatibility how it relates to the running server
      * @param resolved      what the source told us
@@ -38,6 +40,7 @@ public final class InstallService {
      * @param query         the original user query
      */
     public record StagedInstall(Path cachedJar,
+                                String sha512,
                                 JarPluginMeta meta,
                                 CompatibilityCheck compatibility,
                                 ResolvedDownload resolved,
@@ -46,6 +49,11 @@ public final class InstallService {
 
         public boolean isUpdate() {
             return replaces.isPresent();
+        }
+
+        /** @return the jar's own version, or the source's name for it when the jar has none */
+        public String versionName() {
+            return Optional.ofNullable(meta.version()).orElse(resolved.versionName().orElse(null));
         }
     }
 
@@ -81,27 +89,67 @@ public final class InstallService {
     /**
      * Resolves, downloads and validates a plugin. Blocking — call off the main thread.
      *
-     * @param sources       sources to try, in order
+     * @param sources       where to look
      * @param query         the user's query
      * @param serverVersion the running server's Minecraft version
-     * @param downloader    configured downloader
      * @throws Downloader.DownloadException when the plugin cannot be obtained or is not usable
      */
-    public StagedInstall prepare(List<PluginSource> sources,
-                                 String query,
-                                 String serverVersion,
-                                 Downloader downloader) throws Downloader.DownloadException {
-        PluginSource source = sources.stream()
+    public StagedInstall prepare(Sources sources, String query, String serverVersion)
+            throws Downloader.DownloadException {
+        return fetch(sources, resolve(sources, query, serverVersion), query, serverVersion);
+    }
+
+    /**
+     * Like {@link #prepare}, but for a plugin that is already there. Blocking — call off the main thread.
+     *
+     * @return empty when the source's build is the very file in the plugins folder. Catalogues publish a
+     *         hash, so for them that is decided without downloading anything.
+     */
+    public Optional<StagedInstall> prepareUpdate(Sources sources, ManagedPlugin managed, String query,
+                                                 String serverVersion)
+            throws Downloader.DownloadException {
+        ResolvedDownload resolved = resolve(sources, query, serverVersion);
+        if (resolved.checksum().isPresent() && isOnDisk(managed, resolved.checksum().get())) {
+            return Optional.empty();
+        }
+
+        StagedInstall staged = fetch(sources, resolved, query, serverVersion);
+        if (isOnDisk(managed, new Checksum(Checksum.Algorithm.SHA512, staged.sha512()))) {
+            discard(staged);
+            return Optional.empty();
+        }
+        if (!staged.meta().name().equalsIgnoreCase(managed.name())) {
+            discard(staged);
+            throw new Downloader.DownloadException("'" + query + "' now leads to a plugin called "
+                    + staged.meta().name() + " instead of " + managed.name() + ".");
+        }
+        return Optional.of(staged);
+    }
+
+    private static boolean isOnDisk(ManagedPlugin managed, Checksum checksum) {
+        try {
+            return managed.hasJar() && checksum.matches(managed.jar());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static ResolvedDownload resolve(Sources sources, String query, String serverVersion)
+            throws Downloader.DownloadException {
+        PluginSource source = sources.all().stream()
                 .filter(candidate -> candidate.handles(query))
                 .findFirst()
                 .orElseThrow(() -> new Downloader.DownloadException(
                         "No source knows how to handle '" + query + "'. Pass a https:// URL to a "
                                 + "jar, or a Modrinth project slug."));
+        return source.resolve(query, serverVersion);
+    }
 
-        ResolvedDownload resolved = source.resolve(query, serverVersion);
-
+    private StagedInstall fetch(Sources sources, ResolvedDownload resolved, String query,
+                                String serverVersion) throws Downloader.DownloadException {
         Path cached = cacheFolder.resolve(resolved.fileName());
-        Downloader.Result download = downloader.download(resolved.uri(), cached, resolved.sha512());
+        Downloader.Result download =
+                sources.downloader().download(resolved.uri(), cached, resolved.checksum());
 
         JarPluginMeta meta;
         try {
@@ -116,7 +164,13 @@ public final class InstallService {
                 CompatibilityCheck.against(meta.apiVersion(), McVersion.of(serverVersion));
 
         Optional<ManagedPlugin> replaces = registry.find(meta.name());
-        return new StagedInstall(download.file(), meta, compatibility, resolved, replaces, query);
+        return new StagedInstall(download.file(), download.sha512(), meta, compatibility, resolved,
+                replaces, query);
+    }
+
+    /** Throws away a download that is not going to be installed. */
+    public void discard(StagedInstall staged) {
+        deleteQuietly(staged.cachedJar());
     }
 
     /**
@@ -173,9 +227,8 @@ public final class InstallService {
                 target.getFileName().toString(),
                 staged.resolved().projectId().orElse(null),
                 staged.resolved().versionId().orElse(null),
-                Optional.ofNullable(staged.meta().version())
-                        .orElse(staged.resolved().versionName().orElse(null)),
-                sha512Of(staged),
+                staged.versionName(),
+                staged.sha512(),
                 Instant.now()));
 
         String base = (staged.isUpdate() ? "Updated " : "Installed ") + staged.meta().displayName()
@@ -254,10 +307,6 @@ public final class InstallService {
             message.append(" Its classes stay in memory until the server restarts.");
         }
         return new InstallReport(true, message.toString(), stillLoaded);
-    }
-
-    private String sha512Of(StagedInstall staged) {
-        return staged.resolved().sha512().orElse(null);
     }
 
     private static void deleteQuietly(Path path) {

@@ -2,18 +2,20 @@ package de.raindancer.apm.gui;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 import de.raindancer.apm.core.ApmService;
 import de.raindancer.apm.source.PluginSource;
 import de.raindancer.apm.util.Msg;
 import org.bukkit.Material;
+import org.bukkit.entity.Player;
 
 /**
  * Catalogue hits for a search term, one clickable entry each.
  *
  * <p>This is the screen that makes APM usable without ever leaving the game: type a word, look at
- * what comes back, click to install. The results come from Modrinth, already filtered to plugins
- * for the configured loader.
+ * what comes back, click to install. Modrinth and Hangar are both asked; the first line under a
+ * name says which of them the entry comes from.
  */
 public final class SearchResultsMenu extends ApmMenu {
 
@@ -33,6 +35,27 @@ public final class SearchResultsMenu extends ApmMenu {
         this.hits = List.copyOf(hits);
     }
 
+    /** Searches for {@code term} and shows what comes back; {@code parent} is where "back" leads. */
+    public static void search(ApmService service, MenuManager menus, ApmMenu parent,
+                              Player player, String term) {
+        player.sendMessage(Msg.info("Searching for <term>…", Msg.arg("term", term)));
+        service.searchAsync(term, result -> {
+            if (!player.isOnline()) {
+                return;
+            }
+            result.problems().forEach(problem -> player.sendMessage(Msg.error("<detail>",
+                    Msg.arg("detail", problem))));
+            if (result.hits().isEmpty()) {
+                if (result.problems().isEmpty()) {
+                    player.sendMessage(Msg.warn("Nothing found for <term>.", Msg.arg("term", term)));
+                }
+                menus.open(player, parent);
+                return;
+            }
+            menus.open(player, new SearchResultsMenu(service, menus, parent, term, result.hits()));
+        });
+    }
+
     @Override
     public ApmMenu parent() {
         return parent;
@@ -43,17 +66,18 @@ public final class SearchResultsMenu extends ApmMenu {
         clear();
         fillFooterBackground();
 
+        Set<String> known = service.registry().names();
         int slot = 0;
         for (PluginSource.SearchResult hit : hits) {
             if (slot >= size() - 9) {
                 break;
             }
-            boolean installed = service.find(hit.title()).isPresent()
+            boolean installed = known.contains(hit.title())
                     || service.database().get(hit.title()).isPresent();
 
             Icon icon = Icon.of(installed ? Material.LIME_DYE : Material.PAPER)
                     .title("<" + Msg.ACCENT + "><bold><title></bold>", Msg.arg("title", hit.title()))
-                    .lore("modrinth:<slug>", Msg.arg("slug", hit.slug()));
+                    .lore("<query>", Msg.arg("query", hit.query()));
             if (hit.downloads() >= 0) {
                 icon.lore("<downloads> downloads",
                         Msg.arg("downloads", formatCount(hit.downloads())));
@@ -67,14 +91,7 @@ public final class SearchResultsMenu extends ApmMenu {
                     Msg.arg("version", service.serverVersion()));
 
             set(slot++, icon.build(), (player, click) ->
-                    InstallFlow.start(service, menus, this, player, "modrinth:" + hit.slug()));
-        }
-
-        if (hits.isEmpty()) {
-            set(13, Icon.of(Material.STRUCTURE_VOID)
-                    .title("<" + Msg.MUTED + ">Nothing found")
-                    .lore("No plugin matched <term>.", Msg.arg("term", term))
-                    .build());
+                    InstallFlow.start(service, menus, this, player, hit.query()));
         }
 
         set(size() - 5, Icon.of(Material.SPYGLASS)
@@ -83,16 +100,7 @@ public final class SearchResultsMenu extends ApmMenu {
                 .blank()
                 .action("Type a new search term")
                 .build(), (player, click) -> menus.promptForText(player, "a search term",
-                        newTerm -> service.searchAsync(newTerm, (newHits, error) -> {
-                            if (error != null) {
-                                player.sendMessage(Msg.error("Search failed: <detail>",
-                                        Msg.arg("detail", error)));
-                                menus.open(player, parent);
-                                return;
-                            }
-                            menus.open(player,
-                                    new SearchResultsMenu(service, menus, parent, newTerm, newHits));
-                        }),
+                        newTerm -> search(service, menus, parent, player, newTerm),
                         () -> menus.open(player, parent)));
 
         drawBackOrClose(menus, size() - 1);

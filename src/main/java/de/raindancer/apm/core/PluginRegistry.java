@@ -5,11 +5,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 
 import org.bukkit.Server;
@@ -49,45 +52,47 @@ public final class PluginRegistry {
     public List<ManagedPlugin> snapshot() {
         Map<String, ManagedPlugin> byKey = new LinkedHashMap<>();
 
+        // Paper has no public API for "which jar is this plugin from", so every descriptor is read,
+        // once, and matched on the declared name — the name the server registered the plugin under.
+        Map<Path, JarPluginMeta> onDisk = new LinkedHashMap<>();
+        Map<String, Path> activeJars = new HashMap<>();
+        for (Path jar : listCandidateJars()) {
+            PluginJarInspector.inspectQuietly(jar).ifPresent(meta -> {
+                onDisk.put(jar, meta);
+                if (!isParked(jar)) {
+                    activeJars.putIfAbsent(meta.name().toLowerCase(Locale.ROOT), jar);
+                }
+            });
+        }
+
         // 1. Everything the server loaded. These are authoritative for name, version and state.
         for (Plugin plugin : server.getPluginManager().getPlugins()) {
             String name = plugin.getName();
-            Path jar = locateJarFor(name);
-            byKey.put(name.toLowerCase(Locale.ROOT), new ManagedPlugin(
+            String key = name.toLowerCase(Locale.ROOT);
+            Path jar = activeJars.get(key);
+            byKey.put(key, new ManagedPlugin(
                     name,
                     plugin.getPluginMeta().getVersion(),
                     jar,
                     plugin.isEnabled() ? ManagedPlugin.State.ENABLED : ManagedPlugin.State.DISABLED,
                     Optional.of(plugin),
-                    jar == null ? Optional.empty() : PluginJarInspector.inspectQuietly(jar)));
+                    Optional.ofNullable(jar).map(onDisk::get)));
         }
 
         // 2. Jars on disk the server did not load, plus parked jars.
-        for (Path jar : listCandidateJars()) {
-            Optional<JarPluginMeta> meta = PluginJarInspector.inspectQuietly(jar);
-            if (meta.isEmpty()) {
-                continue;
-            }
-            JarPluginMeta descriptor = meta.get();
+        onDisk.forEach((jar, descriptor) -> {
             String key = descriptor.name().toLowerCase(Locale.ROOT);
-            boolean parked = jar.getFileName().toString().endsWith(PARKED_SUFFIX);
-            ManagedPlugin existing = byKey.get(key);
-            if (existing != null) {
-                // A loaded plugin whose jar we could not identify by file name earlier.
-                if (!existing.hasJar() && !parked) {
-                    byKey.put(key, new ManagedPlugin(existing.name(), existing.version(), jar,
-                            existing.state(), existing.live(), meta));
-                }
-                continue;
+            if (byKey.containsKey(key)) {
+                return;
             }
             byKey.put(key, new ManagedPlugin(
                     descriptor.name(),
                     descriptor.version(),
                     jar,
-                    parked ? ManagedPlugin.State.PARKED : ManagedPlugin.State.NOT_LOADED,
+                    isParked(jar) ? ManagedPlugin.State.PARKED : ManagedPlugin.State.NOT_LOADED,
                     Optional.empty(),
-                    meta));
-        }
+                    Optional.of(descriptor)));
+        });
 
         List<ManagedPlugin> result = new ArrayList<>(byKey.values());
         result.sort(Comparator.comparing(ManagedPlugin::name, String.CASE_INSENSITIVE_ORDER));
@@ -104,9 +109,11 @@ public final class PluginRegistry {
                 .findFirst();
     }
 
-    /** @return plugin names for tab completion */
-    public List<String> names() {
-        return snapshot().stream().map(ManagedPlugin::name).toList();
+    /** @return every known plugin name, comparable in any case */
+    public Set<String> names() {
+        Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        snapshot().forEach(plugin -> names.add(plugin.name()));
+        return names;
     }
 
     /** @return every plugin that hard-depends on {@code name} and is currently loaded */
@@ -119,24 +126,8 @@ public final class PluginRegistry {
                 .toList();
     }
 
-    /**
-     * Finds the jar a loaded plugin came from.
-     *
-     * <p>Paper exposes no public API for this, so APM reads every jar's descriptor and matches on
-     * the declared plugin name. That is exact — the name in the descriptor is the name the server
-     * registered the plugin under.
-     */
-    private Path locateJarFor(String pluginName) {
-        for (Path jar : listCandidateJars()) {
-            if (jar.getFileName().toString().endsWith(PARKED_SUFFIX)) {
-                continue;
-            }
-            Optional<JarPluginMeta> meta = PluginJarInspector.inspectQuietly(jar);
-            if (meta.isPresent() && meta.get().name().equalsIgnoreCase(pluginName)) {
-                return jar;
-            }
-        }
-        return null;
+    private static boolean isParked(Path jar) {
+        return jar.getFileName().toString().endsWith(PARKED_SUFFIX);
     }
 
     private List<Path> listCandidateJars() {

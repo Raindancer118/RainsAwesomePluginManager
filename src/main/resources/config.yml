@@ -14,6 +14,7 @@ security:
   # Example of a locked-down setup:
   #   allowed-hosts:
   #     - modrinth.com
+  #     - papermc.io        # Hangar
   #     - github.com
   #     - githubusercontent.com
   allowed-hosts: []
