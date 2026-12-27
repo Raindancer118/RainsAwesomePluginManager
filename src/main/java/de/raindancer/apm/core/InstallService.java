@@ -12,6 +12,7 @@ import de.raindancer.apm.source.ResolvedDownload;
 import de.raindancer.apm.source.Sources;
 import de.raindancer.apm.util.Checksum;
 import de.raindancer.apm.util.Downloader;
+import de.raindancer.apm.util.SafeFileName;
 import de.raindancer.apm.version.CompatibilityCheck;
 import de.raindancer.apm.version.McVersion;
 import org.slf4j.Logger;
@@ -181,7 +182,7 @@ public final class InstallService {
      * @param keepCache      whether the verified download stays in APM's cache folder
      */
     public InstallReport commit(StagedInstall staged, boolean attemptHotLoad, boolean keepCache) {
-        Path target = registry.pluginsFolder().resolve(staged.resolved().fileName());
+        Path target = targetFor(staged);
 
         // Replacing an existing install: stop the old one and get its jar out of the way first,
         // otherwise the server would find two jars declaring the same plugin name.
@@ -248,6 +249,16 @@ public final class InstallService {
                 ? new InstallReport(true, base + " It is loaded and enabled.", false)
                 : new InstallReport(true,
                         base + " It could not be loaded at runtime — restart to activate it.", true);
+    }
+
+    /** Many projects call their jar just {@code plugin.jar}; one plugin must not overwrite another's. */
+    private Path targetFor(StagedInstall staged) {
+        String name = staged.meta().name();
+        Path wanted = registry.pluginsFolder().resolve(staged.resolved().fileName());
+        boolean free = !Files.exists(wanted) || PluginJarInspector.inspectQuietly(wanted)
+                .filter(there -> there.name().equalsIgnoreCase(name)).isPresent();
+        return free ? wanted : registry.pluginsFolder().resolve(
+                SafeFileName.fromName(name + "-" + staged.versionName(), name));
     }
 
     /**

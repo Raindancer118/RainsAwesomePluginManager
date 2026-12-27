@@ -166,6 +166,27 @@ class UpdateServiceTest {
         assertThat(checks.getFirst()).isInstanceOf(UpdateService.Check.Skipped.class);
     }
 
+    @Test
+    @DisplayName("two plugins whose jars share a file name do not overwrite each other")
+    void keepsPluginsWithTheSameFileName() throws Exception {
+        web.answer("/a/plugin.jar", jar("Alpha", "1.0", "26.3", ""))
+                .answer("/b/plugin.jar", jar("Beta", "1.0", "26.3", ""));
+        install(web.url("/a/plugin.jar"));
+        install(web.url("/b/plugin.jar"));
+
+        assertThat(versionOf("Alpha")).isEqualTo("1.0");
+        assertThat(versionOf("Beta")).isEqualTo("1.0");
+
+        web.answer("/b/plugin.jar", jar("Beta", "1.1", "26.3", ""));
+        assertThat(updateAll().headline()).isEqualTo("1 updated, 1 already current");
+        assertThat(versionOf("Alpha")).isEqualTo("1.0");
+        assertThat(versionOf("Beta")).isEqualTo("1.1");
+        assertThat(registry.snapshot()).hasSize(2);
+        try (var jars = Files.list(plugins)) {
+            assertThat(jars).hasSize(2);
+        }
+    }
+
     private void install(String name, String version, String api) throws Exception {
         publish(name, version, api);
         install(web.url("/" + name + ".jar"));
