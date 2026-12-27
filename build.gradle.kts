@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "de.raindancer"
-version = "1.1.0"
+version = "1.2.0"
 
 val paperApiVersion = "26.3.build.169-beta"
 
