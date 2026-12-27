@@ -88,7 +88,9 @@ public final class MainMenu extends ApmMenu {
                         + "<bold>Pending file operations</bold>")
                 .lore(pendingCount == 0
                         ? "Nothing is waiting."
-                        : "<count> operation<s> will run at shutdown.")
+                        : "<count> operation<s> will run at shutdown.",
+                        Msg.arg("count", String.valueOf(pendingCount)),
+                        Msg.arg("s", pendingCount == 1 ? "" : "s"))
                 .lore("Jars whose classes are still loaded")
                 .lore("cannot be deleted or renamed right away.")
                 .blank()
