@@ -142,6 +142,20 @@ class PluginJarInspectorTest {
     }
 
     @Test
+    @DisplayName("a plugin name Paper would refuse, or one that is a path, is refused")
+    void refusesNamesThatArePaths() throws Exception {
+        for (String name : new String[]{"../world", "..", ".", "a/b", "a\\b", "C:evil", "Tab\tName"}) {
+            Path jar = jarWith("plugin.yml", "name: \"" + name.replace("\\", "\\\\") + "\"\nversion: 1\nmain: a.B\n");
+            assertThatThrownBy(() -> PluginJarInspector.inspect(jar)).as(name)
+                    .isInstanceOf(PluginJarInspector.InspectionException.class)
+                    .hasMessageContaining("name");
+        }
+        assertThat(PluginJarInspector.inspect(
+                jarWith("plugin.yml", "name: My Plugin_2.0-b\nversion: 1\nmain: a.B\n")).name())
+                .isEqualTo("My Plugin_2.0-b");
+    }
+
+    @Test
     @DisplayName("inspectQuietly swallows failures instead of throwing")
     void quietInspectionReturnsEmpty() throws Exception {
         Path notAJar = temp.resolve("nope.jar");

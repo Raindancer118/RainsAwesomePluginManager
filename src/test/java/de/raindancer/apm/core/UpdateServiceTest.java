@@ -187,6 +187,21 @@ class UpdateServiceTest {
         }
     }
 
+    @Test
+    @DisplayName("purging a jar whose plugin name is a path deletes nothing outside its own data folder")
+    void purgeStaysInThePluginsFolder() throws Exception {
+        Path world = Files.createDirectories(temp.resolve("world")).resolve("level.dat");
+        Files.writeString(world, "every build on the server");
+        Path neighbour = Files.createDirectories(plugins.resolve("Vault")).resolve("config.yml");
+        Files.writeString(neighbour, "kept: true");
+        for (String name : List.of("../world", "..", ".", "Vault/../Vault")) {
+            Files.write(plugins.resolve("evil.jar"), jar("'" + name + "'", "1.0", "26.3", ""));
+            registry.snapshot().forEach(found -> installs.remove(found, true));
+            assertThat(world).as("the world after purging '%s'", name).exists();
+            assertThat(neighbour).as("a neighbour's settings after purging '%s'", name).exists();
+        }
+    }
+
     private void install(String name, String version, String api) throws Exception {
         publish(name, version, api);
         install(web.url("/" + name + ".jar"));

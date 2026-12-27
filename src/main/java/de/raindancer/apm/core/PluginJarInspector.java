@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
@@ -32,6 +33,12 @@ public final class PluginJarInspector {
 
     /** A descriptor larger than this is not a plugin descriptor, it is an attack or a mistake. */
     private static final int MAX_DESCRIPTOR_BYTES = 512 * 1024;
+
+    /**
+     * What Paper accepts as a plugin name, less names of only dots. The name is also the data folder's, which
+     * {@code /apm purge} deletes, so it must never be a path.
+     */
+    private static final Pattern NAME = Pattern.compile("(?![. ]+$)[A-Za-z0-9 _.-]+");
 
     private PluginJarInspector() {
     }
@@ -136,13 +143,18 @@ public final class PluginJarInspector {
         if (name == null || name.isBlank()) {
             throw new InspectionException(descriptor.fileName() + " declares no plugin name.");
         }
+        name = name.trim();
+        if (!NAME.matcher(name).matches()) {
+            throw new InspectionException(descriptor.fileName()
+                    + " declares a plugin name with characters a name must not have.");
+        }
         String main = string(root, "main");
         if (main == null || main.isBlank()) {
             throw new InspectionException(descriptor.fileName() + " declares no main class.");
         }
 
         return new JarPluginMeta(
-                name.trim(),
+                name,
                 string(root, "version"),
                 main.trim(),
                 string(root, "api-version"),
